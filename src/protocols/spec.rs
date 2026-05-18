@@ -540,7 +540,8 @@ impl GenerationRequest for ChatCompletionRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        // Use session_id from session_params for session-based routing
+        // Explicit session_id wins when present: lets callers pin a conversation
+        // to a worker without depending on message content.
         if let Some(ref session_params) = self.session_params {
             if let Some(session_id) = session_params.get("session_id") {
                 if let Some(session_id_str) = session_id.as_str() {
@@ -551,8 +552,53 @@ impl GenerationRequest for ChatCompletionRequest {
             }
         }
 
-        // Return empty string if no session_id - let routing policy handle this case
-        String::new()
+        // Fall back to concatenating message text in conversation order so the
+        // cache-aware radix tree has a meaningful prefix to match on. Turns of
+        // the same conversation share a common prefix here, which is what the
+        // policy needs to keep them on the same worker.
+        let mut buf = String::new();
+        let push = |buf: &mut String, s: &str| {
+            if s.is_empty() {
+                return;
+            }
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(s);
+        };
+
+        for message in &self.messages {
+            match message {
+                ChatMessage::System { content, .. } => push(&mut buf, content),
+                ChatMessage::User { content, .. } => match content {
+                    UserMessageContent::Text(t) => push(&mut buf, t),
+                    UserMessageContent::Parts(parts) => {
+                        for p in parts {
+                            if let ContentPart::Text { text } = p {
+                                push(&mut buf, text);
+                            }
+                        }
+                    }
+                },
+                ChatMessage::Assistant {
+                    content, reasoning, ..
+                } => {
+                    if let Some(t) = content {
+                        push(&mut buf, t);
+                    }
+                    if let Some(t) = reasoning {
+                        push(&mut buf, t);
+                    }
+                }
+                ChatMessage::Tool { content, .. } => {
+                    if let Some(s) = content.as_str() {
+                        push(&mut buf, s);
+                    }
+                }
+                ChatMessage::Function { content, .. } => push(&mut buf, content),
+            }
+        }
+        buf
     }
 }
 
@@ -3686,5 +3732,145 @@ mod tests {
             }
             _ => panic!("Expected Assistant message"),
         }
+    }
+
+    // ==================================================================
+    // =   ChatCompletionRequest::extract_text_for_routing             =
+    // ==================================================================
+
+    #[test]
+    fn test_chat_extract_text_session_id_wins() {
+        let json = r#"{
+            "model": "m",
+            "messages": [{"role": "user", "content": "ignored"}],
+            "session_params": {"session_id": "sess-123"}
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "sess-123");
+    }
+
+    #[test]
+    fn test_chat_extract_text_session_id_blank_falls_back_to_messages() {
+        let json = r#"{
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "session_params": {"session_id": "   "}
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "hello");
+    }
+
+    #[test]
+    fn test_chat_extract_text_concatenates_system_user_assistant() {
+        let json = r#"{
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "u2"}
+            ]
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "sys\nu1\na1\nu2");
+    }
+
+    #[test]
+    fn test_chat_extract_text_preserves_prefix_across_turns() {
+        let turn1 = r#"{
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "first"}
+            ]
+        }"#;
+        let turn2 = r#"{
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": "second"}
+            ]
+        }"#;
+        let t1: ChatCompletionRequest = serde_json::from_str(turn1).unwrap();
+        let t2: ChatCompletionRequest = serde_json::from_str(turn2).unwrap();
+        let s1 = t1.extract_text_for_routing();
+        let s2 = t2.extract_text_for_routing();
+        assert!(
+            s2.starts_with(&s1),
+            "expected later turn to extend earlier turn's prefix: {s1:?} vs {s2:?}"
+        );
+    }
+
+    #[test]
+    fn test_chat_extract_text_multimodal_user_parts_join_text_only() {
+        let json = r#"{
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
+                    {"type": "text", "text": "world"}
+                ]
+            }]
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "hello\nworld");
+    }
+
+    #[test]
+    fn test_chat_extract_text_assistant_reasoning_included() {
+        let json = r#"{
+            "model": "m",
+            "messages": [{
+                "role": "assistant",
+                "content": "answer",
+                "reasoning": "thoughts"
+            }]
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "answer\nthoughts");
+    }
+
+    #[test]
+    fn test_chat_extract_text_tool_string_content() {
+        let json = r#"{
+            "model": "m",
+            "messages": [{
+                "role": "tool",
+                "content": "tool result",
+                "tool_call_id": "call_1"
+            }]
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "tool result");
+    }
+
+    #[test]
+    fn test_chat_extract_text_empty_messages_yields_empty() {
+        let json = r#"{"model": "m", "messages": []}"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "");
+    }
+
+    #[test]
+    fn test_chat_extract_text_assistant_only_tool_calls_yields_empty() {
+        // Assistant turn with no text content (just tool calls) contributes nothing
+        // — that's fine, the surrounding turns carry the discriminator.
+        let json = r#"{
+            "model": "m",
+            "messages": [{
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{}"}
+                }]
+            }]
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.extract_text_for_routing(), "");
     }
 }
