@@ -68,6 +68,39 @@ use dashmap::DashMap;
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Pick the healthy worker with the lowest load, breaking ties uniformly at random.
+///
+/// Without random tiebreak, `Iterator::min_by_key` returns the same element every
+/// time loads are equal (the last in iteration order). With cache-aware routing and
+/// short, sequential requests, the steady state is `load == 0` on every worker, so
+/// every cold-start conversation pins to that same worker via the radix-tree insert
+/// and stays there via cache hits. The other workers stay idle. Random tiebreak
+/// here spreads cold starts evenly across workers.
+fn min_load_idx_with_random_tiebreak(
+    workers: &[Arc<dyn Worker>],
+    healthy_indices: &[usize],
+) -> Option<usize> {
+    let min_load = healthy_indices
+        .iter()
+        .map(|&idx| workers[idx].load())
+        .min()?;
+
+    let tied: Vec<usize> = healthy_indices
+        .iter()
+        .copied()
+        .filter(|&idx| workers[idx].load() == min_load)
+        .collect();
+
+    match tied.len() {
+        0 => None,
+        1 => Some(tied[0]),
+        n => {
+            let mut rng = rand::rng();
+            Some(tied[rng.random_range(0..n)])
+        }
+    }
+}
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, info};
@@ -193,11 +226,9 @@ impl CacheAwarePolicy {
         RouterMetrics::record_load_balancing_event();
         RouterMetrics::set_load_range(max_load, min_load);
 
-        // Use shortest queue when imbalanced
-        let min_load_idx = healthy_indices
-            .iter()
-            .min_by_key(|&&idx| workers[idx].load())
-            .copied()?;
+        // Use shortest queue when imbalanced; random tiebreak prevents always
+        // picking the same worker when several share the minimum load.
+        let min_load_idx = min_load_idx_with_random_tiebreak(workers, healthy_indices)?;
 
         // Even in imbalanced mode, update the tree to maintain cache state
         if let Some(text) = request_text {
@@ -319,11 +350,9 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 .position(|w| w.url() == tenant_url)
                 .filter(|&idx| workers[idx].is_healthy())
         } else {
-            // Low cache match: use worker with minimum load
-            healthy_indices
-                .iter()
-                .min_by_key(|&&idx| workers[idx].load())
-                .copied()
+            // Low cache match: use worker with minimum load, with random tiebreak
+            // so cold-start conversations don't all pin to the same worker.
+            min_load_idx_with_random_tiebreak(workers, &healthy_indices)
         };
 
         if let Some(idx) = selected_idx {
@@ -573,5 +602,70 @@ mod tests {
         // All requests should now go to worker2
         let idx = policy.select_worker(&workers, Some("test1")).unwrap();
         assert_eq!(idx, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Random tiebreak for min-load selection
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_min_load_idx_random_tiebreak_distributes_when_tied() {
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(
+                "http://w1:8000".to_string(),
+                WorkerType::Regular,
+            )),
+            Arc::new(BasicWorker::new(
+                "http://w2:8000".to_string(),
+                WorkerType::Regular,
+            )),
+        ];
+        let healthy = vec![0usize, 1];
+        let mut counts = [0u32, 0u32];
+        let trials = 2000u32;
+        for _ in 0..trials {
+            let idx = min_load_idx_with_random_tiebreak(&workers, &healthy).unwrap();
+            counts[idx] += 1;
+        }
+        // p=0.5 over 2000 trials -> mean 1000, std ~22. Window 800..1200 is
+        // ~9 std out: essentially impossible to fail by chance, but generous
+        // enough to be insensitive to RNG nuances.
+        assert!(
+            counts[0] > 800 && counts[0] < 1200,
+            "worker 0 picked {} times out of {}",
+            counts[0],
+            trials
+        );
+        assert!(
+            counts[1] > 800 && counts[1] < 1200,
+            "worker 1 picked {} times out of {}",
+            counts[1],
+            trials
+        );
+    }
+
+    #[test]
+    fn test_min_load_idx_prefers_lower_load_no_randomness() {
+        let w1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);
+        let w2 = BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular);
+        for _ in 0..3 {
+            w1.increment_load();
+        }
+        // w1.load() == 3, w2.load() == 0
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(w1), Arc::new(w2)];
+        let healthy = vec![0usize, 1];
+        for _ in 0..50 {
+            let idx = min_load_idx_with_random_tiebreak(&workers, &healthy).unwrap();
+            assert_eq!(idx, 1, "should always pick the lower-load worker");
+        }
+    }
+
+    #[test]
+    fn test_min_load_idx_empty_healthy_returns_none() {
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            "http://w1:8000".to_string(),
+            WorkerType::Regular,
+        ))];
+        assert!(min_load_idx_with_random_tiebreak(&workers, &[]).is_none());
     }
 }
