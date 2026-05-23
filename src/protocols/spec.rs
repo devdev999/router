@@ -1705,6 +1705,15 @@ impl UsageInfo {
 pub struct StreamOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
+
+    /// Vendor-specific stream_options extensions forwarded transparently to the
+    /// upstream worker. Notably vLLM's `continuous_usage_stats`, which makes the
+    /// backend emit `usage` in every streaming chunk rather than only the final
+    /// one. Without this passthrough the typed deserialize+reserialize roundtrip
+    /// in the router would silently drop such fields, and clients (e.g. LiteLLM
+    /// translating Anthropic streaming) lose per-delta token counts.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 // ============= Tool Choice Types =============
@@ -3872,5 +3881,69 @@ mod tests {
         }"#;
         let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.extract_text_for_routing(), "");
+    }
+
+    // ==================================================================
+    // =   StreamOptions vendor-extension passthrough                  =
+    // ==================================================================
+
+    #[test]
+    fn test_stream_options_continuous_usage_stats_survives_roundtrip() {
+        // Regression: the router round-trips request bodies through the typed
+        // ChatCompletionRequest struct. Without #[serde(flatten)] on
+        // StreamOptions, vLLM's `continuous_usage_stats` was silently dropped,
+        // so vLLM emitted `usage` only in the final pre-[DONE] chunk and
+        // downstream clients (LiteLLM → Claude Code) lost per-delta token
+        // counts used to drive live token-rate UI.
+        let json = r#"{
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true}
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        let reserialized = serde_json::to_value(&req).unwrap();
+        let opts = reserialized.get("stream_options").expect("stream_options present");
+        assert_eq!(opts.get("include_usage"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            opts.get("continuous_usage_stats"),
+            Some(&serde_json::json!(true)),
+            "continuous_usage_stats must survive the typed roundtrip; was: {reserialized}"
+        );
+    }
+
+    #[test]
+    fn test_stream_options_unknown_nested_field_survives_roundtrip() {
+        // Generalizes the above: any future vendor extension inside
+        // stream_options should pass through unchanged.
+        let json = r#"{
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "stream_options": {"include_usage": true, "future_field": "abc", "nested": {"k": 1}}
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        let reserialized = serde_json::to_value(&req).unwrap();
+        let opts = reserialized.get("stream_options").expect("stream_options present");
+        assert_eq!(opts.get("future_field"), Some(&serde_json::json!("abc")));
+        assert_eq!(opts.get("nested"), Some(&serde_json::json!({"k": 1})));
+    }
+
+    #[test]
+    fn test_stream_options_include_usage_only_still_serializes_cleanly() {
+        // Sanity check: when no extensions are present, the serialized form
+        // is the plain { "include_usage": true } without spurious keys.
+        let json = r#"{
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        let reserialized = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            reserialized.get("stream_options"),
+            Some(&serde_json::json!({"include_usage": true}))
+        );
     }
 }
